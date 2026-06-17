@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "commonjs",
+    "lib": ["ES2020"],
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "moduleResolution": "node",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "baseUrl": ".",
+    "paths": {
+      "@airgap/coinlib-core": ["./node_modules/@airgap/coinlib-core/dist"],
+      "@airgap/coinlib-core/*": ["./node_modules/@airgap/coinlib-core/dist/*"],
+      "@airgap/crypto": ["./node_modules/@airgap/crypto/dist"],
+      "@airgap/crypto/*": ["./node_modules/@airgap/crypto/dist/*"],
+      "@airgap/ethereum": ["./node_modules/@airgap/ethereum/dist"],
+      "@airgap/ethereum/*": ["./node_modules/@airgap/ethereum/dist/*"],
+      "@airgap/module-kit": ["./node_modules/@airgap/module-kit/dist"],
+      "@airgap/module-kit/*": ["./node_modules/@airgap/module-kit/dist/*"],
+      "@airgap/serializer": ["./node_modules/@airgap/serializer/dist"],
+      "@airgap/serializer/*": ["./node_modules/@airgap/serializer/dist/*"]
+    }
+  },
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "dist"]
+}

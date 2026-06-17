@@ -1,0 +1,577 @@
+import './module-redirect'
+import './warning-filter'
+
+import { Command } from 'commander'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+import * as readline from 'readline'
+import { IACMessageType } from '@airgap/serializer'
+import { importMnemonic, generateMnemonic, deriveKeyPair, fingerprintFromMnemonic, generateRawKeyPair } from './crypto/mnemonic'
+import { ProtocolRegistry } from './protocols/registry'
+import { buildAccountShareMessage, deserializeData, IacMessage, serializeMessages, serializeTransactionResponse } from './serializer/iac'
+import { GpgPasswordStore, SecretRecord } from './store/gpg-store'
+import { displayQrData, renderQrToFile, renderQrToTerminal, renderQrAuto } from './ui/qr'
+import { scanQrFromCamera } from './ui/qr-scan'
+
+const DEFAULT_STORE_DIR = process.env.AIRGAP_CLI_STORAGE_PATH || path.join(os.homedir(), '.airgap-cli')
+
+function getPassphrase(options: any): string | undefined {
+  return options.passphrase || process.env.AIRGAP_PASSPHRASE
+}
+
+function readStdin(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = ''
+    process.stdin.setEncoding('utf8')
+    process.stdin.on('data', (chunk) => {
+      data += chunk
+    })
+    process.stdin.on('end', () => resolve(data))
+    process.stdin.on('error', reject)
+  })
+}
+
+async function prompt(question: string): Promise<string> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    return await new Promise((resolve) => {
+      rl.question(question, (answer) => resolve(answer.trim()))
+    })
+  } finally {
+    rl.close()
+  }
+}
+
+function defaultBasePath(protocol: string): string {
+  switch (protocol) {
+    case 'eth':
+      return "m/44'/60'/0'/0"
+    case 'btc':
+      return "m/44'/0'/0'/0"
+    case 'btc_segwit':
+      return "m/49'/0'/0'/0"
+    case 'btc_taproot':
+      return "m/86'/0'/0'/0"
+    default:
+      return "m/44'/0'/0'/0"
+  }
+}
+
+async function deriveAddress(protocol: string, publicKey: string): Promise<string> {
+  const registry = new ProtocolRegistry()
+  await registry.init()
+  const entry = registry.get(protocol as any)
+  if (!entry) {
+    throw new Error(`Protocol ${protocol} not supported`)
+  }
+  const offlineProtocol = await entry.createOfflineProtocol()
+  const result = await offlineProtocol.getAddressFromPublicKey({ type: 'pub', value: publicKey, format: 'hex' })
+  return typeof result === 'string' ? result : result.address
+}
+
+async function selectRecord(records: SecretRecord[], promptText: string): Promise<SecretRecord | undefined> {
+  if (records.length === 0) return undefined
+  if (records.length === 1) return records[0]
+  console.log(promptText)
+  records.forEach((r, i) => {
+    const extra = r.type === 'derived' ? ` ← ${r.parent}${r.derivationPath ? ':' + r.derivationPath : ''}` : ''
+    const keyHint = r.address || r.publicKey || ''
+    console.log(`  ${i + 1}. ${r.protocol}/${r.name} (${r.type})${extra} ${keyHint}`)
+  })
+  const answer = await prompt('Select: ')
+  const index = parseInt(answer, 10) - 1
+  return records[index]
+}
+
+function makeStore(options: any): GpgPasswordStore {
+  return new GpgPasswordStore({
+    storeDir: options.dir,
+    recipient: options.recipient,
+    passphrase: getPassphrase(options)
+  })
+}
+
+async function resolveSecret(
+  store: GpgPasswordStore,
+  protocol?: string,
+  name?: string,
+  filter?: (r: SecretRecord) => boolean
+): Promise<SecretRecord | undefined> {
+  let records = await store.listSecrets(protocol)
+  if (filter) records = records.filter(filter)
+  if (name) return records.find((r) => r.name === name)
+  return selectRecord(records, 'Multiple secrets found, select one:')
+}
+
+async function main(): Promise<void> {
+  const program = new Command()
+  program.name('airgap').description('CLI AirGap Vault').version('0.1.0')
+
+  program
+    .command('init')
+    .description('Initialize the vault store')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('-r, --recipient <recipient>', 'GPG recipient for asymmetric encryption')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (options) => {
+      const store = makeStore(options)
+      await store.init()
+      console.log(`Initialized AirGap CLI vault at ${options.dir}`)
+    })
+
+  program
+    .command('generate')
+    .description('Generate a new secret (mnemonic or raw key)')
+    .argument('<protocol>', 'protocol symbol (eth, btc, ...)')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('-n, --name <name>', 'secret name (default: timestamp)')
+    .option('--raw', 'generate a raw private key instead of a mnemonic')
+    .option('-w, --words <count>', 'word count (mnemonic only)', '24')
+    .option('--path <path>', 'base derivation path for mnemonic (default: AirGap path)')
+    .option('--entropy-file <file>', 'extra entropy file')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (protocol, options) => {
+      const store = makeStore(options)
+      await store.init()
+      const name = await store.uniqueName(protocol, options.name)
+
+      if (options.raw) {
+        const { secretKey, publicKey } = generateRawKeyPair()
+        const address = await deriveAddress(protocol, publicKey)
+        const record: SecretRecord = {
+          type: 'raw',
+          name,
+          protocol,
+          createdAt: new Date().toISOString(),
+          publicKey,
+          address
+        }
+        await store.saveSecret(record, secretKey)
+        console.log(`Generated raw key: ${protocol}/${name}`)
+        console.log(`Address: ${address}`)
+        console.log(`Public key: ${publicKey}`)
+        return
+      }
+
+      const wordCount = parseInt(options.words, 10)
+      const extraEntropy = options.entropyFile ? fs.readFileSync(options.entropyFile) : undefined
+      const { mnemonic } = generateMnemonic(wordCount as 12 | 15 | 18 | 21 | 24, extraEntropy)
+      const basePath = options.path || defaultBasePath(protocol)
+
+      console.log('\nGenerated mnemonic:')
+      console.log(mnemonic)
+      console.log(`\nName: ${name}`)
+      console.log(`Base path: ${basePath}`)
+      console.log('\nWrite it down. It will now be encrypted and stored.')
+
+      const record: SecretRecord = {
+        type: 'mnemonic',
+        name,
+        protocol,
+        createdAt: new Date().toISOString(),
+        derivationPath: basePath,
+        lastIndex: -1
+      }
+
+      await store.saveSecret(record, mnemonic)
+      console.log(`Secret saved as ${protocol}/${name}`)
+    })
+
+  program
+    .command('import')
+    .description('Import an existing secret (mnemonic or raw key)')
+    .argument('<protocol>', 'protocol symbol')
+    .argument('<secret>', 'mnemonic words or raw private key (hex)')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('-n, --name <name>', 'secret name (default: timestamp)')
+    .option('--raw', 'treat the argument as a raw private key')
+    .option('--path <path>', 'base derivation path (mnemonic only, default: AirGap path)')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (protocol, secret, options) => {
+      const store = makeStore(options)
+      await store.init()
+      const name = await store.uniqueName(protocol, options.name)
+
+      if (options.raw) {
+        const clean = secret.replace(/^0x/, '')
+        const record: SecretRecord = {
+          type: 'raw',
+          name,
+          protocol,
+          createdAt: new Date().toISOString()
+        }
+        await store.saveSecret(record, clean)
+        console.log(`Raw secret imported as ${protocol}/${name}`)
+        return
+      }
+
+      const { mnemonic: normalized } = importMnemonic(secret)
+      const basePath = options.path || defaultBasePath(protocol)
+
+      const record: SecretRecord = {
+        type: 'mnemonic',
+        name,
+        protocol,
+        createdAt: new Date().toISOString(),
+        derivationPath: basePath,
+        lastIndex: -1
+      }
+
+      await store.saveSecret(record, normalized)
+      console.log(`Secret imported and saved as ${protocol}/${name}`)
+      console.log(`Base path: ${basePath}`)
+    })
+
+  program
+    .command('import-raw')
+    .description('Import a raw private key')
+    .argument('<protocol>', 'protocol symbol')
+    .argument('<key>', 'raw private key (hex)')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('-n, --name <name>', 'secret name (default: timestamp)')
+    .option('--public-key <publicKey>', 'optional public key hint')
+    .option('--address <address>', 'optional address hint')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (protocol, key, options) => {
+      const store = makeStore(options)
+      await store.init()
+      const name = await store.uniqueName(protocol, options.name)
+
+      const record: SecretRecord = {
+        type: 'raw',
+        name,
+        protocol,
+        createdAt: new Date().toISOString(),
+        publicKey: options.publicKey,
+        address: options.address
+      }
+
+      await store.saveSecret(record, key.replace(/^0x/, ''))
+      console.log(`Raw secret saved as ${protocol}/${name}`)
+    })
+
+  program
+    .command('add-account')
+    .description('Derive an account from a mnemonic secret')
+    .argument('<protocol>', 'protocol symbol')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('--parent <name>', 'parent mnemonic secret name')
+    .option('--path <path>', 'explicit derivation path (default: next index under parent base path)')
+    .option('-n, --name <name>', 'derived account name (default: auto)')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (protocol, options) => {
+      const store = makeStore(options)
+      await store.init()
+
+      const parentName = options.parent || (await prompt('Parent mnemonic name: '))
+      const parentRecord = await store.findSecret(protocol, parentName)
+      if (!parentRecord) {
+        console.error(`Mnemonic secret ${protocol}/${parentName} not found`)
+        process.exit(1)
+      }
+      if (parentRecord.type !== 'mnemonic') {
+        console.error(`Secret ${protocol}/${parentName} is not a mnemonic`)
+        process.exit(1)
+      }
+
+      const loaded = await store.loadSecret(parentRecord)
+
+      let derivationPath: string
+      let updatedParent = false
+
+      if (options.path) {
+        derivationPath = options.path
+      } else {
+        const basePath = parentRecord.derivationPath || defaultBasePath(protocol)
+        const nextIndex = (parentRecord.lastIndex ?? -1) + 1
+        derivationPath = `${basePath}/${nextIndex}`
+        parentRecord.lastIndex = nextIndex
+        parentRecord.derivationPath = basePath
+        updatedParent = true
+      }
+
+      const { publicKey } = await deriveKeyPair(loaded.payload, derivationPath)
+      const address = await deriveAddress(protocol, publicKey)
+
+      const defaultName = options.path
+        ? `${parentName}-${options.path.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        : `${parentName}-${(parentRecord.lastIndex ?? 0)}`
+      const name = await store.uniqueName(protocol, options.name || defaultName)
+
+      const record: SecretRecord = {
+        type: 'derived',
+        name,
+        protocol,
+        createdAt: new Date().toISOString(),
+        parent: parentName,
+        derivationPath,
+        publicKey,
+        address
+      }
+
+      const payload = JSON.stringify({ parent: parentName, path: derivationPath })
+      await store.saveSecret(record, payload)
+      if (updatedParent) {
+        await store.updateSecret(parentRecord)
+      }
+      console.log(`Added account: ${address}`)
+      console.log(`Public key: ${publicKey}`)
+      console.log(`Path: ${derivationPath}`)
+      console.log(`Saved as ${protocol}/${name}`)
+    })
+
+  program
+    .command('list')
+    .description('List stored secrets')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('--protocol <protocol>', 'filter by protocol')
+    .action(async (options) => {
+      const store = makeStore(options)
+      await store.init()
+      const secrets = await store.listSecrets(options.protocol)
+      if (secrets.length === 0) {
+        console.log('No secrets stored.')
+        return
+      }
+      for (const secret of secrets) {
+        const extra = secret.type === 'derived' ? ` ← ${secret.parent}${secret.derivationPath ? ':' + secret.derivationPath : ''}` : ''
+        const keyHint = secret.address || secret.publicKey || ''
+        console.log(`${secret.protocol}/${secret.name}  ${secret.type}${extra}  ${keyHint}`)
+      }
+    })
+
+  program
+    .command('sync')
+    .description('Generate an account-share QR for AirGap Wallet')
+    .argument('[protocol]', 'protocol symbol')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('-n, --name <name>', 'secret name')
+    .option('-o, --output <file>', 'output PNG file')
+    .option('-t, --terminal', 'force render QR in terminal')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (protocol, options) => {
+      const store = makeStore(options)
+      await store.init()
+
+      const record = await resolveSecret(store, protocol, options.name, (r) => r.type !== 'mnemonic')
+      if (!record) {
+        console.error('No account secret found')
+        process.exit(1)
+      }
+
+      const loaded = await loadAccountSecret(store, record)
+      if (!loaded.publicKey) {
+        console.error('Account has no public key')
+        process.exit(1)
+      }
+
+      const masterFingerprint = record.type === 'derived' && record.parent
+        ? await fingerprintForParent(store, record.protocol, record.parent)
+        : fingerprintFromPublicKey(loaded.publicKey)
+
+      const message = await buildAccountShareMessage({
+        protocol: record.protocol as any,
+        publicKey: loaded.publicKey,
+        derivationPath: record.derivationPath || defaultBasePath(record.protocol) + '/0',
+        isExtendedPublicKey: false,
+        masterFingerprint,
+        groupId: masterFingerprint,
+        groupLabel: record.name,
+        isActive: true
+      })
+
+      const serialized = await serializeMessages([message])
+
+      if (options.output) {
+        await renderQrToFile(serialized, options.output)
+        console.error(`QR saved to ${options.output}`)
+      } else if (options.terminal) {
+        displayQrData(serialized, true)
+        await renderQrToTerminal(serialized)
+      } else {
+        await renderQrAuto(serialized, options.output)
+      }
+    })
+
+  program
+    .command('sign')
+    .description('Sign a transaction or message from an IAC string, stdin, file, or camera')
+    .argument('[iac]', 'IAC serialized string or path to file')
+    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
+    .option('--file', 'treat argument as file path')
+    .option('--camera', 'scan the IAC string from a USB camera QR code')
+    .option('--camera-device <device>', 'camera device path (default: first /dev/video*)')
+    .option('--camera-timeout <ms>', 'camera scan timeout in milliseconds', '60000')
+    .option('--camera-warmup <ms>', 'camera warmup delay before scanning', '1500')
+    .option('--camera-retries <n>', 'max capture attempts (0 = unlimited until timeout)', '0')
+    .option('-o, --output <file>', 'output signed IAC to PNG file')
+    .option('-t, --terminal', 'force render signed QR in terminal')
+    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
+    .action(async (iac, options) => {
+      let data: string
+      if (options.camera) {
+        console.error('Scanning QR code from camera...')
+        data = await scanQrFromCamera({
+          device: options.cameraDevice,
+          timeoutMs: parseInt(options.cameraTimeout, 10),
+          warmupMs: parseInt(options.cameraWarmup, 10),
+          maxAttempts: parseInt(options.cameraRetries, 10)
+        })
+        console.error('QR code scanned successfully.')
+      } else if (!iac) {
+        if (!process.stdin.isTTY) {
+          data = (await readStdin()).trim()
+        } else {
+          console.error('Provide an IAC string, use --file with a path, pipe via stdin, or use --camera')
+          process.exit(1)
+        }
+      } else {
+        data = options.file ? fs.readFileSync(iac, 'utf-8').trim() : iac
+      }
+      const store = makeStore(options)
+      await store.init()
+      const registry = new ProtocolRegistry()
+      await registry.init()
+
+      const messages = await deserializeData(data)
+      if (messages.length === 0) {
+        console.error('No valid messages found')
+        process.exit(1)
+      }
+
+      for (const message of messages) {
+        if (message.type === IACMessageType.TransactionSignRequest) {
+          const payload = message.payload as any
+          const publicKey = payload.publicKey
+          const record = await findSecretByPublicKey(store, publicKey)
+          if (!record) {
+            console.error(`No secret found for public key ${publicKey}`)
+            process.exit(1)
+          }
+
+          const loaded = await loadAccountSecret(store, record)
+          if (!loaded.secretKey) {
+            console.error(`Could not derive private key for ${record.protocol}/${record.name}`)
+            process.exit(1)
+          }
+
+          const entry = registry.get(message.protocol)
+          if (!entry) {
+            console.error(`Protocol ${message.protocol} not supported`)
+            process.exit(1)
+          }
+
+          const protocol = await entry.createOfflineProtocol()
+          const signed = await protocol.signTransactionWithSecretKey(payload.transaction, {
+            type: 'priv',
+            value: loaded.secretKey,
+            format: 'hex'
+          })
+
+          const signedSerialized = 'serialized' in signed ? signed.serialized : JSON.stringify(signed)
+          const responseMessage: IacMessage = {
+            id: message.id,
+            protocol: message.protocol,
+            type: IACMessageType.TransactionSignResponse,
+            payload: { transaction: signedSerialized, accountIdentifier: publicKey }
+          }
+
+          const serializedChunks = await serializeTransactionResponse(responseMessage)
+
+          if (options.output) {
+            await renderQrToFile(serializedChunks[0], options.output)
+            console.error(`QR saved to ${options.output}`)
+          } else if (options.terminal) {
+            for (const chunk of serializedChunks) {
+              displayQrData(chunk, true)
+              await renderQrToTerminal(chunk)
+            }
+          } else {
+            for (const [index, chunk] of serializedChunks.entries()) {
+              const fallback =
+                serializedChunks.length > 1
+                  ? path.join(os.tmpdir(), `airgap-signed-${index}-${Date.now()}.png`)
+                  : undefined
+              await renderQrAuto(chunk, fallback)
+            }
+          }
+        } else {
+          console.error(`Unsupported message type: ${message.type}`)
+        }
+      }
+    })
+
+  await program.parseAsync(process.argv)
+}
+
+async function loadAccountSecret(store: GpgPasswordStore, record: SecretRecord): Promise<{ publicKey?: string; secretKey?: string; address?: string }> {
+  if (record.type === 'raw') {
+    const loaded = await store.loadSecret(record)
+    return {
+      publicKey: record.publicKey,
+      secretKey: loaded.payload,
+      address: record.address
+    }
+  }
+
+  if (record.type === 'derived') {
+    const loaded = await store.loadSecret(record)
+    const parsed = JSON.parse(loaded.payload)
+    const parent = await store.loadSecretByName(record.protocol, parsed.parent)
+    if (!parent || parent.type !== 'mnemonic') {
+      throw new Error(`Parent mnemonic ${parsed.parent} not found`)
+    }
+    const { secretKey, publicKey } = await deriveKeyPair(parent.payload, parsed.path)
+    return { secretKey, publicKey, address: record.address }
+  }
+
+  if (record.type === 'mnemonic') {
+    // Treat mnemonic itself as the account at index 0 of its base path
+    const loaded = await store.loadSecret(record)
+    const basePath = record.derivationPath || defaultBasePath(record.protocol)
+    const path = `${basePath}/0`
+    const { secretKey, publicKey } = await deriveKeyPair(loaded.payload, path)
+    return { secretKey, publicKey }
+  }
+
+  return {}
+}
+
+async function findSecretByPublicKey(store: GpgPasswordStore, publicKey: string): Promise<SecretRecord | undefined> {
+  const records = await store.listSecrets()
+  const matches = records.filter((r) => r.publicKey === publicKey)
+  if (matches.length === 0) {
+    // Fallback: derive from mnemonic secrets to find a match
+    for (const r of records) {
+      if (r.type !== 'mnemonic') continue
+      try {
+        const loaded = await loadAccountSecret(store, r)
+        if (loaded.publicKey === publicKey) return r
+      } catch {
+        // ignore
+      }
+    }
+    return undefined
+  }
+  if (matches.length === 1) return matches[0]
+  return selectRecord(matches, 'Multiple secrets match this public key, select one:')
+}
+
+async function fingerprintForParent(store: GpgPasswordStore, protocol: string, parentName: string): Promise<string> {
+  const parent = await store.loadSecretByName(protocol, parentName)
+  if (!parent || parent.type !== 'mnemonic') {
+    return '00000000'
+  }
+  return fingerprintFromMnemonic(parent.payload)
+}
+
+function fingerprintFromPublicKey(publicKey: string): string {
+  const crypto = require('crypto')
+  return crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 8)
+}
+
+main().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})

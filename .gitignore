@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-binary/
+dist-offline/
+*.log
+.airgap-cli/
+.DS_Store

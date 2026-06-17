@@ -1,0 +1,72 @@
+{
+  "name": "@airgap/cli",
+  "version": "0.1.0",
+  "description": "CLI-based AirGap Vault for airgapped systems",
+  "main": "dist/index.js",
+  "bin": {
+    "airgap": "dist/cli.js"
+  },
+  "pkg": {
+    "scripts": [
+      "dist/**/*.js",
+      "node_modules/@airgap/**/*.js",
+      "node_modules/@stablelib/**/*.js",
+      "node_modules/jimp/**/*.js",
+      "node_modules/jsqr/**/*.js",
+      "node_modules/qrcode/**/*.js",
+      "node_modules/qrcode-terminal/**/*.js",
+      "node_modules/bip39/**/*.js",
+      "node_modules/commander/**/*.js",
+      "node_modules/**/*.js",
+      "../airgap-coin-lib/packages/**/*.js"
+    ],
+    "assets": [
+      "node_modules/@airgap/coinlib-core/dist/dependencies/**/*",
+      "node_modules/@airgap/serializer/dist/v2/schemas/generated/*.json",
+      "node_modules/@airgap/serializer/dist/v3/schemas/generated/*.json",
+      "node_modules/@airgap/serializer/dist/v3/schemas/definitions/*.js",
+      "node_modules/@airgap/serializer/dist/v2/schemas/definitions/*.js"
+    ],
+    "targets": [
+      "node24-linuxstatic-x64"
+    ]
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc",
+    "dev": "ts-node src/cli.ts",
+    "lint": "tsc --noEmit",
+    "package:offline": "node scripts/package-offline.js",
+    "package:binary": "node scripts/package-binary.js",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@airgap/bitcoin": "file:../airgap-coin-lib/packages/bitcoin/dist",
+    "@airgap/coinlib-core": "file:../airgap-coin-lib/packages/core/dist",
+    "@airgap/crypto": "file:../airgap-coin-lib/packages/crypto/dist",
+    "@airgap/ethereum": "file:../airgap-coin-lib/packages/ethereum/dist",
+    "@airgap/module-kit": "file:../airgap-coin-lib/packages/module-kit/dist",
+    "@airgap/serializer": "file:../airgap-coin-lib/packages/serializer/dist",
+    "@airgap/wallet": "file:../airgap-coin-lib/packages/wallet/dist",
+    "bip39": "^3.1.0",
+    "commander": "^12.1.0",
+    "jimp": "^0.22.12",
+    "jsqr": "^1.4.0",
+    "qrcode": "^1.5.3",
+    "qrcode-terminal": "^0.12.0",
+    "secp256k1": "^4.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/qrcode-terminal": "^0.12.2",
+    "@types/secp256k1": "^4.0.6",
+    "@yao-pkg/pkg": "^6.20.0",
+    "esbuild": "^0.23.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.5"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "private": true
+}
