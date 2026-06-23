@@ -8,11 +8,11 @@ import * as os from 'os'
 import * as path from 'path'
 import * as readline from 'readline'
 import { IACMessageType } from '@airgap/serializer'
-import { importMnemonic, generateMnemonic, deriveKeyPair, fingerprintFromMnemonic, generateRawKeyPair } from './crypto/mnemonic'
+import { importMnemonic, generateMnemonic, deriveKeyPair, fingerprintFromMnemonic, generateRawKeyPair, deriveRawPublicKey } from './crypto/mnemonic'
 import { ProtocolRegistry } from './protocols/registry'
 import { buildAccountShareMessage, deserializeDataWithVersion, IacMessage, serializeMessages, serializeTransactionResponseForVersion } from './serializer/iac'
 import { GpgPasswordStore, SecretRecord } from './store/gpg-store'
-import { displayQrData, renderQrToFile, renderQrToTerminal, renderQrAuto } from './ui/qr'
+import { displayQrData, renderQrToFile, renderQrToTerminal, renderQrAuto, registerTempFile } from './ui/qr'
 import { scanQrFromCamera } from './ui/qr-scan'
 
 const DEFAULT_STORE_DIR = process.env.AIRGAP_CLI_STORAGE_PATH || path.join(os.homedir(), '.airgap-cli')
@@ -74,6 +74,11 @@ async function prompt(question: string): Promise<string> {
   } finally {
     rl.close()
   }
+}
+
+async function confirm(question: string): Promise<boolean> {
+  const answer = await prompt(`${question} (y/N) `)
+  return answer.toLowerCase() === 'y' || answer.toLowerCase() === 'yes'
 }
 
 function defaultBasePath(protocol: string): string {
@@ -241,6 +246,8 @@ async function main(): Promise<void> {
     .option('-n, --name <name>', 'secret name (default: timestamp)')
     .option('--raw', 'treat the argument as a raw private key')
     .option('--path <path>', 'base derivation path (mnemonic only, default: AirGap path)')
+    .option('--public-key <publicKey>', 'public key hint (raw key only, auto-derived if omitted)')
+    .option('--address <address>', 'address hint (raw key only, auto-derived if omitted)')
     .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
     .action(async (protocol, secret, options) => {
       const store = await makeStore(options)
@@ -249,14 +256,31 @@ async function main(): Promise<void> {
 
       if (options.raw) {
         const clean = secret.replace(/^0x/, '')
+        let publicKey = options.publicKey
+        let address = options.address
+        if (!publicKey || !address) {
+          const derived = deriveRawPublicKey(clean)
+          if (!publicKey) publicKey = derived
+          if (!address) {
+            try {
+              address = await deriveAddress(protocol, derived)
+            } catch {
+              // leave undefined if protocol not supported
+            }
+          }
+        }
         const record: SecretRecord = {
           type: 'raw',
           name,
           protocol,
-          createdAt: new Date().toISOString()
+          createdAt: new Date().toISOString(),
+          publicKey,
+          address
         }
         await store.saveSecret(record, clean)
         console.log(`Raw secret imported as ${protocol}/${name}`)
+        if (address) console.log(`Address: ${address}`)
+        if (publicKey) console.log(`Public key: ${publicKey}`)
         return
       }
 
@@ -275,34 +299,6 @@ async function main(): Promise<void> {
       await store.saveSecret(record, normalized)
       console.log(`Secret imported and saved as ${protocol}/${name}`)
       console.log(`Base path: ${basePath}`)
-    })
-
-  program
-    .command('import-raw')
-    .description('Import a raw private key')
-    .argument('<protocol>', 'protocol symbol')
-    .argument('<key>', 'raw private key (hex)')
-    .option('-d, --dir <dir>', 'store directory', DEFAULT_STORE_DIR)
-    .option('-n, --name <name>', 'secret name (default: timestamp)')
-    .option('--public-key <publicKey>', 'optional public key hint')
-    .option('--address <address>', 'optional address hint')
-    .option('-p, --passphrase <passphrase>', 'GPG passphrase (or set AIRGAP_PASSPHRASE env var)')
-    .action(async (protocol, key, options) => {
-      const store = await makeStore(options)
-      await store.init()
-      const name = await store.uniqueName(protocol, options.name)
-
-      const record: SecretRecord = {
-        type: 'raw',
-        name,
-        protocol,
-        createdAt: new Date().toISOString(),
-        publicKey: options.publicKey,
-        address: options.address
-      }
-
-      await store.saveSecret(record, key.replace(/^0x/, ''))
-      console.log(`Raw secret saved as ${protocol}/${name}`)
     })
 
   program
@@ -408,6 +404,11 @@ async function main(): Promise<void> {
       const record = await resolveSecret(store, protocol, options.name)
       if (!record) {
         console.error('No secret found')
+        process.exit(1)
+      }
+      const confirmed = await confirm(`Delete ${record.protocol}/${record.name}?`)
+      if (!confirmed) {
+        console.error('Aborted.')
         process.exit(1)
       }
       await store.deleteSecret(record)
@@ -582,6 +583,7 @@ async function main(): Promise<void> {
                 serializedChunks.length > 1
                   ? path.join(os.tmpdir(), `airgap-signed-${messageIndex}-${chunkIndex}-${Date.now()}.png`)
                   : undefined
+              if (fallback) registerTempFile(fallback)
               await renderQrAuto(chunk, fallback)
             }
           }
@@ -629,7 +631,7 @@ async function loadAccountSecret(store: GpgPasswordStore, record: SecretRecord):
   return {}
 }
 
-async function findSecretByPublicKey(store: GpgPasswordStore, publicKey: string, registry?: ProtocolRegistry): Promise<SecretRecord | undefined> {
+async function findSecretByPublicKey(store: GpgPasswordStore, publicKey: string): Promise<SecretRecord | undefined> {
   const records = await store.listSecrets()
   const matches = records.filter((r) => r.publicKey === publicKey)
   if (matches.length === 0) {

@@ -35,6 +35,7 @@
     "build": "rm -rf dist && tsc",
     "dev": "ts-node src/cli.ts",
     "lint": "tsc --noEmit",
+    "test": "ts-node tests/crypto.test.ts && ts-node tests/store.test.ts",
     "package:offline": "node scripts/package-offline.js",
     "package:binary": "node scripts/package-binary.js",
     "start": "node dist/cli.js"

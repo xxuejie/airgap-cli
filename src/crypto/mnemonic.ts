@@ -98,3 +98,12 @@ export function generateRawKeyPair(): RawKeyPair {
     publicKey: publicKey.toString('hex')
   }
 }
+
+export function deriveRawPublicKey(secretKeyHex: string): string {
+  const privateKey = Buffer.from(secretKeyHex.replace(/^0x/, ''), 'hex')
+  if (!secp256k1.privateKeyVerify(privateKey)) {
+    throw new Error('Invalid private key')
+  }
+  const publicKey = Buffer.from(secp256k1.publicKeyCreate(privateKey, true))
+  return publicKey.toString('hex')
+}

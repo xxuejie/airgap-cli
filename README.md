@@ -9,12 +9,14 @@ Written by Kimi K2.7 Code with human guidance.
 ## Features
 
 - GPG encrypted secret storage (symmetric passphrase or asymmetric recipient)
+- Standard BIP39/BIP32 key derivation (addresses match hardware wallets)
 - BIP39 mnemonic generation and import
 - Raw private key generation and import
 - HD account derivation from mnemonic secrets
 - AirGap sync QR generation for AirGap Wallet
 - Ethereum transaction signing over AirGap IAC v2/v3
 - USB camera QR scanning support
+- Secret deletion with confirmation
 - Single portable static Linux binary
 
 ## Requirements
@@ -170,6 +172,12 @@ asymmetric GPG recipient:
 airgap init -r KEY_ID
 ```
 
+The recipient is persisted in `config.json` inside the vault directory, so
+subsequent commands will use it automatically without repeating `-r`.
+
+The GPG passphrase is never passed as a command-line argument; it is fed to
+`gpg` via a pipe (`--passphrase-fd`) to avoid leaking it through `ps(1)`.
+
 ## Workflow with AirGap Wallet
 
 This section describes a typical setup and usage flow between AirGap Wallet on a
@@ -282,6 +290,13 @@ If you prefer to manage a single address without a mnemonic, generate a raw key:
 airgap generate eth --raw -p mypassphrase -n rawkey1
 ```
 
+You can also import an existing raw private key. The public key and address are
+derived automatically:
+
+```bash
+airgap import eth 0x... --raw -p mypassphrase -n rawkey1
+```
+
 Then sync and sign with the same commands using `-n rawkey1`. Raw keys cannot
 derive additional accounts.
 
@@ -332,6 +347,10 @@ airgap import eth "abandon abandon ..." -p mypassphrase -n mywallet
 airgap import eth 0x... --raw -p mypassphrase -n rawkey1
 ```
 
+The public key and address are auto-derived from the private key. You can
+override them with `--public-key` and `--address` if needed (e.g. for
+protocols the CLI doesn't natively support).
+
 ### Derive an account from a mnemonic
 
 ```bash
@@ -353,6 +372,16 @@ airgap add-account eth --parent mywallet --path "m/44'/60'/0'/0/5" -p mypassphra
 airgap list -p mypassphrase
 airgap list --protocol eth -p mypassphrase
 ```
+
+### Delete a secret
+
+```bash
+airgap delete eth -n mywallet -p mypassphrase
+```
+
+Deletion requires interactive confirmation (`y/N`). If multiple secrets match,
+you will be prompted to select one. This removes both the encrypted `.gpg` file
+and the `.json` metadata.
 
 ### Generate an AirGap sync QR
 

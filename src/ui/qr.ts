@@ -1,7 +1,20 @@
+import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import * as qr from 'qrcode'
 import * as qrcodeTerminal from 'qrcode-terminal'
+
+const tempFiles: Set<string> = new Set()
+
+process.on('exit', () => {
+  for (const file of tempFiles) {
+    try { fs.unlinkSync(file) } catch { /* ignore */ }
+  }
+})
+
+export function registerTempFile(filePath: string): void {
+  tempFiles.add(filePath)
+}
 
 export async function renderQrToTerminal(data: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -74,6 +87,7 @@ export async function renderQrAuto(data: string, fallbackFilePath?: string): Pro
 
   const filePath = fallbackFilePath || path.join(os.tmpdir(), `airgap-qr-${Date.now()}.png`)
   await renderQrToFile(data, filePath)
+  registerTempFile(filePath)
   console.error(`Terminal too narrow for QR code (need ${terminalQrWidth(data)} columns, have ${process.stdout.columns}).`)
   console.error(`QR saved to ${filePath}`)
   return { type: 'png', path: filePath }
