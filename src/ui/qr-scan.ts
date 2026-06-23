@@ -118,13 +118,12 @@ async function scanWithZbarcam(device: string, timeoutMs: number, warmupMs: numb
       }
     }
 
-    scanTimer = setTimeout(() => {
-      fail(`Camera scan timed out after ${timeoutMs}ms`)
-    }, timeoutMs)
-
     warmupTimer = setTimeout(() => {
-      // zbarcam is now warmed up; any stdout data after this point is a real scan result.
+      // zbarcam is now warmed up; start the scan timeout and accept results.
       warmupTimer = null
+      scanTimer = setTimeout(() => {
+        fail(`Camera scan timed out after ${timeoutMs}ms`)
+      }, timeoutMs)
     }, warmupMs)
 
     proc.stdout.on('data', (chunk: Buffer) => {
@@ -159,12 +158,11 @@ async function scanWithFswebcamZbarimg(
   maxAttempts: number
 ): Promise<string> {
   const tmpFile = path.join(os.tmpdir(), `airgap-scan-${Date.now()}-${Math.random().toString(36).slice(2)}.png`)
+  await delay(warmupMs)
   const start = Date.now()
   const resolutions = ['1920x1080', '1280x720', '800x600']
   let attempt = 0
   let lastError: Error | undefined
-
-  await delay(warmupMs)
 
   try {
     while (Date.now() - start < timeoutMs && attempt < maxAttempts) {
@@ -211,12 +209,11 @@ async function scanWithFswebcamJsqr(
   maxAttempts: number
 ): Promise<string> {
   const tmpFile = path.join(os.tmpdir(), `airgap-scan-${Date.now()}-${Math.random().toString(36).slice(2)}.png`)
+  await delay(warmupMs)
   const start = Date.now()
   const resolutions = ['1920x1080', '1280x720', '800x600']
   let attempt = 0
   let lastError: Error | undefined
-
-  await delay(warmupMs)
 
   try {
     while (Date.now() - start < timeoutMs && attempt < maxAttempts) {

@@ -120,7 +120,7 @@ export class GpgPasswordStore {
     try {
       await fs.access(target)
       if (name) {
-        // user-specided name conflict: append timestamp
+        // user-specified name conflict: append timestamp
         return `${base}-${timestampName()}`
       }
       // timestamp conflict: append counter
@@ -185,21 +185,19 @@ class SymmetricGpgBackend implements GpgBackend {
   async encrypt(data: Buffer, targetFile: string): Promise<void> {
     const args = ['--batch', '--yes', '--pinentry-mode', 'loopback']
     if (this.passphrase) {
-      args.push('--passphrase', this.passphrase)
+      args.push('--passphrase-fd', '3')
     }
     args.push('--symmetric', '--cipher-algo', 'AES256', '--s2k-digest-algo', 'SHA512', '--output', targetFile, '-')
-    const child = spawn('gpg', args)
-    await pipeAndWait(child, data)
+    await runGpgWithPassphrase(args, this.passphrase, data)
   }
 
   async decrypt(sourceFile: string): Promise<Buffer> {
     const args = ['--batch', '--yes', '--pinentry-mode', 'loopback']
     if (this.passphrase) {
-      args.push('--passphrase', this.passphrase)
+      args.push('--passphrase-fd', '3')
     }
     args.push('--decrypt', sourceFile)
-    const { stdout } = await execFileAsync('gpg', args, { encoding: 'buffer' })
-    return stdout
+    return runGpgWithPassphraseAndCapture(args, this.passphrase)
   }
 
   async isAvailable(): Promise<boolean> {
@@ -218,21 +216,19 @@ class AsymmetricGpgBackend implements GpgBackend {
   async encrypt(data: Buffer, targetFile: string): Promise<void> {
     const args = ['--batch', '--yes', '--pinentry-mode', 'loopback']
     if (this.passphrase) {
-      args.push('--passphrase', this.passphrase)
+      args.push('--passphrase-fd', '3')
     }
     args.push('--trust-model', 'always', '--encrypt', '--recipient', this.recipient, '--output', targetFile, '-')
-    const child = spawn('gpg', args)
-    await pipeAndWait(child, data)
+    await runGpgWithPassphrase(args, this.passphrase, data)
   }
 
   async decrypt(sourceFile: string): Promise<Buffer> {
     const args = ['--batch', '--yes', '--pinentry-mode', 'loopback']
     if (this.passphrase) {
-      args.push('--passphrase', this.passphrase)
+      args.push('--passphrase-fd', '3')
     }
     args.push('--decrypt', sourceFile)
-    const { stdout } = await execFileAsync('gpg', args, { encoding: 'buffer' })
-    return stdout
+    return runGpgWithPassphraseAndCapture(args, this.passphrase)
   }
 
   async isAvailable(): Promise<boolean> {
@@ -245,12 +241,15 @@ class AsymmetricGpgBackend implements GpgBackend {
   }
 }
 
-async function pipeAndWait(child: ReturnType<typeof spawn>, data: Buffer): Promise<void> {
+function runGpg(args: string[], stdio: any): ReturnType<typeof spawn> {
+  return spawn('gpg', args, { stdio })
+}
+
+async function runGpgWithPassphrase(args: string[], passphrase: string | undefined, stdinData: Buffer): Promise<void> {
   return new Promise((resolve, reject) => {
+    const child = runGpg(args, ['pipe', 'ignore', 'pipe', 'pipe'])
     let stderr = ''
-    child.stdin?.write(data)
-    child.stdin?.end()
-    child.stderr?.on('data', (chunk) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString()
     })
     child.on('error', reject)
@@ -261,5 +260,39 @@ async function pipeAndWait(child: ReturnType<typeof spawn>, data: Buffer): Promi
         reject(new Error(`gpg failed with code ${code}: ${stderr}`))
       }
     })
+    if (passphrase && child.stdio[3]) {
+      const fd = child.stdio[3] as import('stream').Writable
+      fd.write(passphrase)
+      fd.end()
+    }
+    child.stdin?.write(stdinData)
+    child.stdin?.end()
+  })
+}
+
+async function runGpgWithPassphraseAndCapture(args: string[], passphrase: string | undefined): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = runGpg(args, ['ignore', 'pipe', 'pipe', 'pipe'])
+    const chunks: Buffer[] = []
+    let stderr = ''
+    child.stdout?.on('data', (chunk: Buffer) => {
+      chunks.push(chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString()
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(chunks))
+      } else {
+        reject(new Error(`gpg failed with code ${code}: ${stderr}`))
+      }
+    })
+    if (passphrase && child.stdio[3]) {
+      const fd = child.stdio[3] as import('stream').Writable
+      fd.write(passphrase)
+      fd.end()
+    }
   })
 }

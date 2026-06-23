@@ -1,8 +1,19 @@
 import { derive } from '@airgap/crypto'
 import { CryptoConfiguration } from '@airgap/module-kit'
 import * as bip39 from 'bip39'
-import { createHash, randomBytes, pbkdf2Sync } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import * as secp256k1 from 'secp256k1'
+
+function supportsHashAlgorithm(algo: string): boolean {
+  try {
+    createHash(algo)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const RIPEMD160_ALGO = supportsHashAlgorithm('ripemd160') ? 'ripemd160' : 'rmd160'
 
 export interface GeneratedSecret {
   mnemonic: string
@@ -14,31 +25,38 @@ export interface RawKeyPair {
   publicKey: string
 }
 
-export function generateMnemonic(wordCount: 12 | 15 | 18 | 21 | 24 = 24, extraEntropy?: Buffer): GeneratedSecret {
+export async function generateMnemonic(wordCount: 12 | 15 | 18 | 21 | 24 = 24, extraEntropy?: Buffer): Promise<GeneratedSecret> {
   const strength = (wordCount / 3) * 32
   const random = randomBytes(strength / 8)
   const entropy = extraEntropy ? mixEntropy(random, extraEntropy) : random
   const mnemonic = bip39.entropyToMnemonic(entropy.toString('hex'))
   return {
     mnemonic,
-    fingerprint: fingerprintFromMnemonic(mnemonic)
+    fingerprint: await fingerprintFromMnemonic(mnemonic)
   }
 }
 
-export function importMnemonic(mnemonic: string): GeneratedSecret {
+export async function importMnemonic(mnemonic: string): Promise<GeneratedSecret> {
   if (!bip39.validateMnemonic(mnemonic)) {
     throw new Error('Invalid mnemonic')
   }
   return {
     mnemonic,
-    fingerprint: fingerprintFromMnemonic(mnemonic)
+    fingerprint: await fingerprintFromMnemonic(mnemonic)
   }
 }
 
-export function fingerprintFromMnemonic(mnemonic: string): string {
+export async function fingerprintFromMnemonic(mnemonic: string): Promise<string> {
   const seed = mnemonicToSeedSync(mnemonic)
-  const hash = createHash('sha256').update(seed).digest('hex')
-  return hash.slice(0, 8)
+  const config: CryptoConfiguration = { algorithm: 'secp256k1', secretType: 'secret' }
+  const derivative = await derive(config, seed)
+  if (!derivative.publicKey) {
+    throw new Error('Failed to derive master public key for fingerprint')
+  }
+  const publicKey = Buffer.from(derivative.publicKey, 'hex')
+  const sha256 = createHash('sha256').update(publicKey).digest()
+  const hash = createHash(RIPEMD160_ALGO).update(sha256).digest()
+  return hash.toString('hex').slice(0, 8)
 }
 
 export function mixEntropy(a: Buffer, b: Buffer): Buffer {
@@ -47,12 +65,16 @@ export function mixEntropy(a: Buffer, b: Buffer): Buffer {
   for (let i = 0; i < length; i++) {
     out[i] = (a[i] ?? 0) ^ (b[i] ?? 0)
   }
-  return createHash('sha256').update(out).digest()
+  // Hash and truncate to the length of `a` (the sized random entropy), so the
+  // resulting entropy matches the requested word count.
+  const hashed = createHash('sha256').update(out).digest()
+  return hashed.slice(0, a.length)
 }
 
 export function mnemonicToSeedSync(mnemonic: string, password: string = ''): Buffer {
-  // BIP39 standard: PBKDF2-HMAC-SHA512 with 2048 iterations
-  return pbkdf2Sync(bip39.mnemonicToEntropy(mnemonic), `mnemonic${password}`, 2048, 64, 'sha512')
+  // BIP39 standard: PBKDF2-HMAC-SHA512 with 2048 iterations, using the mnemonic
+  // phrase (UTF-8 NFKD) as the password and "mnemonic"+password as the salt.
+  return bip39.mnemonicToSeedSync(mnemonic, password)
 }
 
 export async function deriveKeyPair(mnemonic: string, derivationPath: string): Promise<{ secretKey: string; publicKey: string }> {
@@ -62,9 +84,7 @@ export async function deriveKeyPair(mnemonic: string, derivationPath: string): P
   if (!derivative.secretKey || !derivative.publicKey) {
     throw new Error('Failed to derive key pair')
   }
-  const secretKey = Buffer.from(derivative.secretKey, 'hex').toString('hex')
-  const publicKey = Buffer.from(derivative.publicKey, 'hex').toString('hex')
-  return { secretKey, publicKey }
+  return { secretKey: derivative.secretKey, publicKey: derivative.publicKey }
 }
 
 export function generateRawKeyPair(): RawKeyPair {

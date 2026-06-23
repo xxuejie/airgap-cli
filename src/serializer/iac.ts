@@ -44,6 +44,11 @@ export async function serializeMessages(messages: IACMessageDefinitionObjectV3[]
 }
 
 export async function deserializeData(data: string): Promise<IacMessage[]> {
+  const { messages } = await deserializeDataWithVersion(data)
+  return messages
+}
+
+export async function deserializeDataWithVersion(data: string): Promise<{ messages: IacMessage[]; version: 2 | 3 }> {
   // Try v3 first
   try {
     const result = await SerializerV3.getInstance().deserialize(data)
@@ -51,7 +56,7 @@ export async function deserializeData(data: string): Promise<IacMessage[]> {
       .filter((item: Result<IACMessageDefinitionObjectV3, Error>): item is { ok: true; value: IACMessageDefinitionObjectV3 } => item.ok)
       .map((item: { ok: true; value: IACMessageDefinitionObjectV3 }) => item.value as IacMessage)
     if (messages.length > 0) {
-      return messages
+      return { messages, version: 3 }
     }
   } catch {
     // ignore, try v2
@@ -60,7 +65,10 @@ export async function deserializeData(data: string): Promise<IacMessage[]> {
   // Fall back to v2 (returns array of strings)
   const v2 = Serializer.getInstance()
   const deserialized = await v2.deserialize([data])
-  return deserialized.map((msg) => msg as unknown as IacMessage)
+  return {
+    messages: deserialized.map((msg) => msg as unknown as IacMessage),
+    version: 2
+  }
 }
 
 export async function serializeTransactionRequest(message: IacMessage): Promise<string[]> {
@@ -69,4 +77,16 @@ export async function serializeTransactionRequest(message: IacMessage): Promise<
 
 export async function serializeTransactionResponse(message: IacMessage): Promise<string[]> {
   return Serializer.getInstance().serialize([message as any])
+}
+
+export async function serializeTransactionResponseV3(message: IacMessage): Promise<string> {
+  return SerializerV3.getInstance().serialize([message as any])
+}
+
+export async function serializeTransactionResponseForVersion(message: IacMessage, version: 2 | 3): Promise<string[]> {
+  if (version === 3) {
+    const serialized = await serializeTransactionResponseV3(message)
+    return [serialized]
+  }
+  return serializeTransactionResponse(message)
 }

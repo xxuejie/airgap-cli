@@ -9,8 +9,10 @@ export async function renderQrToTerminal(data: string): Promise<void> {
       if (typeof result === 'string') {
         console.log(result)
         resolve()
-      } else {
+      } else if (result === undefined) {
         resolve()
+      } else {
+        reject(new Error('Failed to generate terminal QR code'))
       }
     })
   })
